@@ -98,10 +98,18 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $asmName = "A$PluginId"
-$binCandidates = @(
-    (Join-Path $projectRoot "bin\$Configuration\net8.0-windows10.0.22621.0"),
-    (Join-Path $projectRoot "bin\$Configuration\net8.0")
-)
+$binCandidates = if ($resolvedSourceDir) {
+    @(
+        (Join-Path $projectRoot "bin\$Configuration\net8.0-windows10.0.22621.0"),
+        (Join-Path $projectRoot "bin\$Configuration\net8.0")
+    )
+}
+else {
+    @(
+        (Join-Path $projectRoot "bin\$Configuration\net8.0"),
+        (Join-Path $projectRoot "bin\$Configuration\net8.0-windows10.0.22621.0")
+    )
+}
 $binDir = $binCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ "$asmName.dll") } | Select-Object -First 1
 if (-not $binDir) {
     $dllHit = Get-ChildItem -LiteralPath (Join-Path $projectRoot "bin\$Configuration") -Recurse -Filter "$asmName.dll" -File | Select-Object -First 1

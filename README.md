@@ -27,7 +27,7 @@ PotatoVN 纯原生 WinUI 3 插件，记录每次游玩的起止时段，在「�
 
 ## 构建
 
-需要 Windows 10/11、.NET 8+ SDK 与 PotatoVN 源码或本地安装目录：
+需要 Windows 10/11、.NET 8+ SDK 与本地已安装的 PotatoVN：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build-package.ps1 -Configuration Release
