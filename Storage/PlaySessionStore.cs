@@ -341,24 +341,28 @@ internal sealed class PlaySessionStore
     {
         lock (_ioLock)
         {
+            if (!deleteData)
+            {
+                // Preserve active-sessions.json and sessions.jsonl across hot-reload / upgrade
+                // so the new plugin instance can seamlessly resume in-progress sessions.
+                TryDeleteFile(ActiveSessionsFilePath + ".tmp");
+                return;
+            }
+
             TryDeleteFile(ActiveSessionsFilePath);
             TryDeleteFile(ActiveSessionsFilePath + ".tmp");
-
-            if (deleteData)
+            TryDeleteFile(SessionsLogFilePath);
+            TryDeleteFile(SessionsLogFilePath + ".tmp");
+            try
             {
-                TryDeleteFile(SessionsLogFilePath);
-                TryDeleteFile(SessionsLogFilePath + ".tmp");
-                try
+                if (Directory.Exists(DataDirectory) && !Directory.EnumerateFileSystemEntries(DataDirectory).Any())
                 {
-                    if (Directory.Exists(DataDirectory) && !Directory.EnumerateFileSystemEntries(DataDirectory).Any())
-                    {
-                        Directory.Delete(DataDirectory, recursive: false);
-                    }
+                    Directory.Delete(DataDirectory, recursive: false);
                 }
-                catch
-                {
-                    // Ignore directory removal failure.
-                }
+            }
+            catch
+            {
+                // Ignore directory removal failure.
             }
         }
     }

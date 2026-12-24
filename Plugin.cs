@@ -62,7 +62,7 @@ public sealed class Plugin : IPlugin, IPluginSetting
         }
 
         _enhancer?.Stop();
-        _tracker?.Stop();
+        _tracker?.Stop(preserveActiveSessions: !deleteData);
 
         _store.CleanupOnUninstall(deleteData);
 

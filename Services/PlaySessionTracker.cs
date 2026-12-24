@@ -62,7 +62,7 @@ internal sealed class PlaySessionTracker
         ReconcileOnStartup();
     }
 
-    public void Stop()
+    public void Stop(bool preserveActiveSessions = false)
     {
         _disposed = true;
 
@@ -75,9 +75,51 @@ internal sealed class PlaySessionTracker
             // Ignore messenger unregister errors during uninstall.
         }
 
+        bool hasActiveSessions = false;
+        if (preserveActiveSessions)
+        {
+            lock (_stateLock)
+            {
+                hasActiveSessions = _activeSessions.Count > 0;
+            }
+        }
+
+        List<BgTaskBase>? bgTasks = hasActiveSessions ? SafeGetBgTasks() : null;
+        DateTimeOffset now = PlaySessionStore.TrimToSeconds(DateTimeOffset.Now);
+
         lock (_stateLock)
         {
+            DateTimeOffset? prevTick = _lastTickAt;
             StopHeartbeatTimerLocked();
+
+            if (preserveActiveSessions && _activeSessions.Count > 0)
+            {
+                bool isSleepGap = prevTick is { } lastTick && (now - lastTick) > SleepGapThreshold;
+                if (!isSleepGap)
+                {
+                    foreach ((Guid gameUuid, ActiveSessionEntry entry) in _activeSessions)
+                    {
+                        string? resolvedName = ResolveGameName(gameUuid, entry.GameName);
+                        if (!string.IsNullOrWhiteSpace(resolvedName))
+                        {
+                            entry.GameName = resolvedName;
+                        }
+
+                        bool pastGrace = (now - entry.StartedAt) >= TaskGracePeriod;
+                        bool taskStillRunning = bgTasks is null
+                            || !pastGrace
+                            || IsHostPlayTimeTaskRunning(bgTasks, gameUuid, resolvedName);
+
+                        if (taskStillRunning && now > entry.LastSeenAt)
+                        {
+                            entry.LastSeenAt = now;
+                        }
+                    }
+                }
+
+                SafeSaveActiveSessionsLocked();
+            }
+
             _activeSessions.Clear();
             _consecutiveTaskMisses.Clear();
         }
@@ -106,11 +148,18 @@ internal sealed class PlaySessionTracker
                 }
 
                 string? resolvedName = ResolveGameName(gameUuid, entry.GameName);
-                if (IsHostPlayTimeTaskRunning(bgTasks, gameUuid, resolvedName))
+                bool hostTaskRunning = IsHostPlayTimeTaskRunning(bgTasks, gameUuid, resolvedName);
+                bool withinGrace = (now - entry.StartedAt) >= TimeSpan.Zero
+                    && (now - entry.StartedAt) < TaskGracePeriod;
+
+                if (hostTaskRunning || bgTasks is null || withinGrace)
                 {
                     if (!_activeSessions.ContainsKey(gameUuid))
                     {
-                        DateTimeOffset safeLastSeen = now >= entry.LastSeenAt ? now : entry.LastSeenAt;
+                        // Only advance lastSeenAt to `now` once the host play-time task is confirmed running.
+                        DateTimeOffset resumedLastSeen = hostTaskRunning && now >= entry.LastSeenAt
+                            ? now
+                            : entry.LastSeenAt;
                         _activeSessions[gameUuid] = new ActiveSessionEntry
                         {
                             Version = 1,
@@ -118,7 +167,7 @@ internal sealed class PlaySessionTracker
                             GameUuid = gameUuid.ToString("D"),
                             GameName = resolvedName,
                             StartedAt = PlaySessionStore.TrimToSeconds(entry.StartedAt),
-                            LastSeenAt = PlaySessionStore.TrimToSeconds(safeLastSeen)
+                            LastSeenAt = PlaySessionStore.TrimToSeconds(resumedLastSeen)
                         };
                         _consecutiveTaskMisses.Remove(gameUuid);
                     }
