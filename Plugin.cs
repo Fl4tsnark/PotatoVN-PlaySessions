@@ -18,7 +18,7 @@ public sealed class Plugin : IPlugin, IPluginSetting
 {
     public static readonly Guid PluginId = new("7e4b9c21-6f38-4d5a-9b14-8c2f1a6e3d90");
     public const string PluginDisplayName = "分段游玩记录";
-    public const string PluginDescription = "记录每次游玩的起止时段，在游玩时长页以分段柱状图展示，支持悬停查看与补录编辑，不修改宿主原有时长数据。";
+    public const string PluginDescription = "记录每次游玩的起止时段，在游玩时长页以分段柱状图展示，支持悬停查看与补录编辑";
 
     private IPotatoVnApi? _hostApi;
     private PlaySessionStore _store = new();
