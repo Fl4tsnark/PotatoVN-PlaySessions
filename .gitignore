@@ -1,0 +1,22 @@
+# Build results
+[Bb]in/
+[Oo]bj/
+artifacts/
+dist/
+.packages/
+TestResults/
+
+# IDE user files
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
