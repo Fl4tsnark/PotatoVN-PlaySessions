@@ -5,7 +5,9 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using PotatoVN.PlaySessions.Models;
 using PotatoVN.PlaySessions.Storage;
 using Windows.System;
@@ -29,7 +31,8 @@ internal static class SessionManagerDialog
         PlaySessionStore store,
         DateOnly? initialDate,
         Action onDataChanged,
-        Action<InfoBarSeverity, string> log)
+        Action<InfoBarSeverity, string> log,
+        Func<PlaySessionRecord?>? getActiveSession = null)
     {
         if (_isOpen || hostElement.XamlRoot is null)
         {
@@ -46,8 +49,10 @@ internal static class SessionManagerDialog
 
             List<PlaySessionRecord> workingRecords = store
                 .ReadSessionsForGame(game.Uuid)
+                .Where(record => record.EndReason != SessionEndReasons.Active)
                 .Select(CloneRecord)
                 .ToList();
+            var originalIds = workingRecords.Select(record => record.Id).ToHashSet(StringComparer.Ordinal);
             workingRecords.Sort(static (a, b) => a.Start.CompareTo(b.Start));
 
             var dialog = new ContentDialog
@@ -223,6 +228,14 @@ internal static class SessionManagerDialog
                     visible = indexed;
                 }
 
+                PlaySessionRecord? activeSession = getActiveSession?.Invoke();
+                bool showActive = activeSession is not null
+                    && (filterDate is null || OverlapsLocalDate(activeSession, filterDate.Value));
+                if (showActive)
+                {
+                    visible.Add((0, activeSession!));
+                }
+
                 if (visible.Count == 0)
                 {
                     listView.Visibility = Visibility.Collapsed;
@@ -240,6 +253,7 @@ internal static class SessionManagerDialog
 
                     foreach ((int index, PlaySessionRecord record) in visible)
                     {
+                        bool isActive = ReferenceEquals(record, activeSession);
                         DateTimeOffset localStart = record.Start.ToLocalTime();
                         DateTimeOffset localEnd = record.End.ToLocalTime();
                         TimeSpan duration = localEnd - localStart;
@@ -252,19 +266,41 @@ internal static class SessionManagerDialog
                         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                        var idxBlock = new TextBlock
+                        Brush? activeBrush = null;
+                        string timeDisplay;
+                        if (isActive)
                         {
-                            Text = $"#{index}",
-                            FontSize = 13,
-                            Opacity = 0.45,
-                            VerticalAlignment = VerticalAlignment.Center
-                        };
-                        Grid.SetColumn(idxBlock, 0);
-                        rowGrid.Children.Add(idxBlock);
-
-                        string timeDisplay = localStart.Date == localEnd.Date
-                            ? $"{localStart:yyyy/MM/dd} {localStart:HH:mm}~{localEnd:HH:mm}"
-                            : $"{localStart:MM/dd HH:mm}~{localEnd:MM/dd HH:mm}";
+                            activeBrush = ResolveThemeBrush(
+                                "AccentTextFillColorPrimaryBrush",
+                                hostElement.ActualTheme == ElementTheme.Dark
+                                    ? Color.FromArgb(255, 0x99, 0xEB, 0xFF)
+                                    : Color.FromArgb(255, 0x00, 0x5A, 0x9E));
+                            rowGrid.Children.Add(new Ellipse
+                            {
+                                Width = 6,
+                                Height = 6,
+                                Fill = activeBrush,
+                                HorizontalAlignment = HorizontalAlignment.Left,
+                                Margin = new Thickness(4, 0, 0, 0),
+                                VerticalAlignment = VerticalAlignment.Center
+                            });
+                            timeDisplay = localStart.Date == DateTime.Now.Date
+                                ? $"{localStart:yyyy/MM/dd} {localStart:HH:mm}~进行中"
+                                : $"{localStart:MM/dd HH:mm}~进行中";
+                        }
+                        else
+                        {
+                            rowGrid.Children.Add(new TextBlock
+                            {
+                                Text = $"#{index}",
+                                FontSize = 13,
+                                Opacity = 0.45,
+                                VerticalAlignment = VerticalAlignment.Center
+                            });
+                            timeDisplay = localStart.Date == localEnd.Date
+                                ? $"{localStart:yyyy/MM/dd} {localStart:HH:mm}~{localEnd:HH:mm}"
+                                : $"{localStart:MM/dd HH:mm}~{localEnd:MM/dd HH:mm}";
+                        }
 
                         var timeBlock = new TextBlock
                         {
@@ -275,7 +311,7 @@ internal static class SessionManagerDialog
                         Grid.SetColumn(timeBlock, 1);
                         rowGrid.Children.Add(timeBlock);
 
-                        string reason = FormatShortReason(record.EndReason);
+                        string reason = isActive ? "游玩中" : FormatShortReason(record.EndReason);
                         string meta = string.IsNullOrEmpty(reason)
                             ? FormatDuration(duration)
                             : $"{FormatDuration(duration)} · {reason}";
@@ -284,9 +320,10 @@ internal static class SessionManagerDialog
                         {
                             Text = meta,
                             FontSize = 13,
-                            Opacity = 0.6,
+                            Opacity = isActive ? 1.0 : 0.6,
                             VerticalAlignment = VerticalAlignment.Center
                         };
+                        if (activeBrush is not null) metaBlock.Foreground = activeBrush;
                         Grid.SetColumn(metaBlock, 2);
                         rowGrid.Children.Add(metaBlock);
 
@@ -296,11 +333,11 @@ internal static class SessionManagerDialog
                             Padding = new Thickness(8, 2, 8, 2),
                             HorizontalContentAlignment = HorizontalAlignment.Stretch,
                             Content = rowGrid,
-                            Tag = record
+                            Tag = isActive ? null : record
                         };
                         listView.Items.Add(listItem);
 
-                        if (selectSessionId is not null && string.Equals(record.Id, selectSessionId, StringComparison.Ordinal))
+                        if (!isActive && selectSessionId is not null && string.Equals(record.Id, selectSessionId, StringComparison.Ordinal))
                         {
                             itemToSelect = listItem;
                         }
@@ -314,8 +351,9 @@ internal static class SessionManagerDialog
                 }
 
                 double totalSeconds = visible.Sum(item => Math.Max(0, (item.Record.End - item.Record.Start).TotalSeconds));
+                string suffix = !showActive ? string.Empty : visible.Count == 1 ? "（游玩中）" : "（含游玩中）";
                 summaryText.Text = visible.Count > 0
-                    ? $"共 {visible.Count} 条 · 合计 {FormatDuration(TimeSpan.FromSeconds(totalSeconds))}"
+                    ? $"共 {visible.Count} 条 · 合计 {FormatDuration(TimeSpan.FromSeconds(totalSeconds))}{suffix}"
                     : "共 0 条记录";
 
                 UpdateSelectionButtons();
@@ -458,6 +496,7 @@ internal static class SessionManagerDialog
                     BorderBrush = ResolveThemeBrush("ContentDialogBorderBrush", Color.FromArgb(65, 255, 255, 255)),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
+                    TabFocusNavigation = KeyboardNavigationMode.Cycle,
                     Child = cardContent
                 };
                 try
@@ -492,25 +531,64 @@ internal static class SessionManagerDialog
                     backdrop.Height = sender.Size.Height;
                 }
 
-                void ClosePopup()
+                void FocusEditor()
                 {
-                    xamlRoot.Changed -= OnXamlRootChanged;
-                    popup.IsOpen = false;
-                    if (ReferenceEquals(activeEditorPopup, popup))
+                    if (!startInput.FocusFirstSegment())
                     {
-                        activeEditorPopup = null;
-                        closeActivePopup = null;
+                        cancelBtn.Focus(FocusState.Programmatic);
                     }
                 }
 
-                backdrop.KeyDown += (_, e) =>
+                void OnBackdropLoaded(object sender, RoutedEventArgs e)
+                {
+                    backdrop.Loaded -= OnBackdropLoaded;
+                    FocusEditor();
+                }
+
+                void OnBackdropPreviewKeyDown(object sender, KeyRoutedEventArgs e)
                 {
                     if (e.Key == VirtualKey.Escape)
                     {
                         e.Handled = true;
                         ClosePopup();
                     }
-                };
+                }
+
+                void OnBackdropKeyDown(object sender, KeyRoutedEventArgs e)
+                {
+                    if (e.Key == VirtualKey.Escape)
+                    {
+                        e.Handled = true;
+                        ClosePopup();
+                    }
+                }
+
+                void ClosePopup()
+                {
+                    xamlRoot.Changed -= OnXamlRootChanged;
+                    backdrop.Loaded -= OnBackdropLoaded;
+                    backdrop.PreviewKeyDown -= OnBackdropPreviewKeyDown;
+                    backdrop.KeyDown -= OnBackdropKeyDown;
+                    popup.IsOpen = false;
+                    if (ReferenceEquals(activeEditorPopup, popup))
+                    {
+                        activeEditorPopup = null;
+                        closeActivePopup = null;
+                    }
+
+                    try
+                    {
+                        addBtn.Focus(FocusState.Programmatic);
+                    }
+                    catch
+                    {
+                        // Ignore focus restore failures during dialog teardown.
+                    }
+                }
+
+                backdrop.Loaded += OnBackdropLoaded;
+                backdrop.PreviewKeyDown += OnBackdropPreviewKeyDown;
+                backdrop.KeyDown += OnBackdropKeyDown;
 
                 closeIconBtn.Click += (_, _) => ClosePopup();
                 cancelBtn.Click += (_, _) => ClosePopup();
@@ -562,6 +640,7 @@ internal static class SessionManagerDialog
                 activeEditorPopup = popup;
                 closeActivePopup = ClosePopup;
                 popup.IsOpen = true;
+                FocusEditor();
             }
 
             // Events
@@ -609,13 +688,22 @@ internal static class SessionManagerDialog
                 {
                     try
                     {
-                        store.ReplaceSessionsForGame(game.Uuid, workingRecords);
+                        store.ReplaceSessionsForGame(game.Uuid, workingRecords, originalIds);
                         onDataChanged();
                     }
                     catch (Exception ex)
                     {
                         log(InfoBarSeverity.Warning, $"保存游玩时段失败: {ex.Message}");
                     }
+                }
+            };
+
+            dialog.Closing += (_, args) =>
+            {
+                if (activeEditorPopup is not null && args.Result == ContentDialogResult.None)
+                {
+                    args.Cancel = true;
+                    closeActivePopup?.Invoke();
                 }
             };
 

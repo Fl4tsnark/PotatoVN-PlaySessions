@@ -39,9 +39,10 @@ public sealed class Plugin : IPlugin, IPluginSetting
         _store = new PlaySessionStore();
 
         _tracker = new PlaySessionTracker(hostApi, _store, SafeLog);
-        _enhancer = new PlayedTimePageEnhancer(hostApi, _store, SafeLog);
+        _enhancer = new PlayedTimePageEnhancer(hostApi, _store, _tracker, SafeLog);
 
         _tracker.GameStopped += _ => _enhancer.NotifyPossibleWindowWake();
+        _tracker.SessionStateChanged += gameUuid => _enhancer.NotifySessionStateChanged(gameUuid);
 
         _tracker.Start();
         _enhancer.Start();

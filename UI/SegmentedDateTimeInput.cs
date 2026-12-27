@@ -48,6 +48,8 @@ internal sealed class SegmentedDateTimeInput : UserControl
     private int _focusedIndex = -1;
     private string _typingBuffer = string.Empty;
 
+    public bool FocusFirstSegment() => _segments[0].Host.Focus(FocusState.Programmatic);
+
     public SegmentedDateTimeInput()
     {
         DateTime now = DateTime.Now;

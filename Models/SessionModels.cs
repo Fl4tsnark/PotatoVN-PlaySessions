@@ -8,6 +8,7 @@ internal static class SessionEndReasons
     public const string Recovered = "recovered";
     public const string SleepSplit = "sleep_split";
     public const string Manual = "manual";
+    public const string Active = "active";
 }
 
 internal sealed class PlaySessionRecord
@@ -66,7 +67,8 @@ internal sealed record DailySessionSlice(
     DateTimeOffset SliceStart,
     DateTimeOffset SliceEnd,
     string EndReason,
-    bool ContinuesToNextDay)
+    bool ContinuesToNextDay,
+    bool IsActive = false)
 {
     public TimeSpan Duration => SliceEnd - SliceStart;
 }

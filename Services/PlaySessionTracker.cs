@@ -16,6 +16,21 @@ internal sealed class PlaySessionTracker
     private static readonly TimeSpan SleepGapThreshold = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan TaskGracePeriod = TimeSpan.FromSeconds(15);
 
+    internal static (DateTimeOffset End, string EndReason) ResolveStopSettlement(
+        DateTimeOffset startedAt,
+        DateTimeOffset lastSeenAt,
+        DateTimeOffset? lastTickAt,
+        DateTimeOffset now)
+    {
+        bool isSleepGap = lastTickAt is { } prevTick && (now - prevTick) > SleepGapThreshold;
+        if (isSleepGap)
+        {
+            return (lastSeenAt, SessionEndReasons.SleepSplit);
+        }
+
+        return (now >= startedAt ? now : lastSeenAt, SessionEndReasons.Normal);
+    }
+
     private readonly IPotatoVnApi _hostApi;
     private readonly PlaySessionStore _store;
     private readonly Action<InfoBarSeverity, string> _log;
@@ -31,6 +46,59 @@ internal sealed class PlaySessionTracker
     private volatile bool _disposed;
 
     public event Action<Guid>? GameStopped;
+    public event Action<Guid>? SessionStateChanged;
+
+    public bool HasActiveSession(Guid gameUuid)
+    {
+        if (gameUuid == Guid.Empty) return false;
+        lock (_stateLock)
+        {
+            return _activeSessions.ContainsKey(gameUuid);
+        }
+    }
+
+    /// <summary>
+    /// Returns a live point-in-time record for the game's currently-running session,
+    /// or null if no session is active for that game. Caps the end timestamp at LastSeenAt
+    /// if a sleep gap is detected before the next heartbeat splits the session.
+    /// </summary>
+    public PlaySessionRecord? GetLiveActiveSessionRecord(Guid gameUuid, DateTimeOffset? nowOverride = null)
+    {
+        if (gameUuid == Guid.Empty) return null;
+
+        DateTimeOffset now = PlaySessionStore.TrimToSeconds(nowOverride ?? DateTimeOffset.Now);
+
+        lock (_stateLock)
+        {
+            if (!_activeSessions.TryGetValue(gameUuid, out ActiveSessionEntry? entry))
+            {
+                return null;
+            }
+
+            DateTimeOffset start = PlaySessionStore.TrimToSeconds(entry.StartedAt);
+            DateTimeOffset lastSeen = PlaySessionStore.TrimToSeconds(entry.LastSeenAt);
+            bool isSleepGap = _lastTickAt is { } prevTick && (now - prevTick) > SleepGapThreshold;
+
+            DateTimeOffset end = isSleepGap
+                ? lastSeen
+                : (now >= lastSeen ? now : lastSeen);
+
+            if (end <= start)
+            {
+                end = start.AddSeconds(1);
+            }
+
+            return new PlaySessionRecord
+            {
+                Version = 1,
+                Id = entry.Id,
+                GameUuid = entry.GameUuid,
+                Start = start,
+                End = end,
+                EndReason = SessionEndReasons.Active
+            };
+        }
+    }
 
     public PlaySessionTracker(
         IPotatoVnApi hostApi,
@@ -232,6 +300,8 @@ internal sealed class PlaySessionTracker
             _lastTickAt ??= now;
             UpdateHeartbeatTimerLocked();
         }
+
+        NotifySessionStateChanged(game.Uuid);
     }
 
     private void OnGameStopped(Galgame? game)
@@ -250,13 +320,17 @@ internal sealed class PlaySessionTracker
             if (_activeSessions.Remove(game.Uuid, out ActiveSessionEntry? entry))
             {
                 _consecutiveTaskMisses.Remove(game.Uuid);
-                DateTimeOffset end = now >= entry.StartedAt ? now : entry.LastSeenAt;
+                (DateTimeOffset end, string endReason) = ResolveStopSettlement(
+                    entry.StartedAt,
+                    entry.LastSeenAt,
+                    _lastTickAt,
+                    now);
                 FinalizeSessionLocked(
                     entry.Id,
                     game.Uuid,
                     entry.StartedAt,
                     end,
-                    SessionEndReasons.Normal);
+                    endReason);
 
                 SafeSaveActiveSessionsLocked();
                 UpdateHeartbeatTimerLocked();
@@ -271,6 +345,8 @@ internal sealed class PlaySessionTracker
         {
             // Ignore observer errors.
         }
+
+        NotifySessionStateChanged(game.Uuid);
     }
 
     private void OnHeartbeatTick(object? _)
@@ -282,6 +358,7 @@ internal sealed class PlaySessionTracker
         {
             List<BgTaskBase>? bgTasks = SafeGetBgTasks();
             DateTimeOffset now = PlaySessionStore.TrimToSeconds(DateTimeOffset.Now);
+            List<Guid>? stateChangedGames = null;
 
             lock (_stateLock)
             {
@@ -331,6 +408,8 @@ internal sealed class PlaySessionTracker
                             entry.StartedAt,
                             entry.LastSeenAt,
                             SessionEndReasons.SleepSplit);
+                        stateChangedGames ??= new List<Guid>();
+                        stateChangedGames.Add(gameUuid);
 
                         if (taskStillRunning)
                         {
@@ -352,6 +431,8 @@ internal sealed class PlaySessionTracker
                             entry.StartedAt,
                             entry.LastSeenAt,
                             SessionEndReasons.Recovered);
+                        stateChangedGames ??= new List<Guid>();
+                        stateChangedGames.Add(gameUuid);
                         toRemove ??= new List<Guid>();
                         toRemove.Add(gameUuid);
                     }
@@ -374,6 +455,14 @@ internal sealed class PlaySessionTracker
                 SafeSaveActiveSessionsLocked();
                 UpdateHeartbeatTimerLocked();
             }
+
+            if (stateChangedGames is not null)
+            {
+                foreach (Guid id in stateChangedGames)
+                {
+                    NotifySessionStateChanged(id);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -382,6 +471,18 @@ internal sealed class PlaySessionTracker
         finally
         {
             Interlocked.Exchange(ref _tickInProgress, 0);
+        }
+    }
+
+    private void NotifySessionStateChanged(Guid gameUuid)
+    {
+        try
+        {
+            SessionStateChanged?.Invoke(gameUuid);
+        }
+        catch
+        {
+            // Ignore observer errors.
         }
     }
 

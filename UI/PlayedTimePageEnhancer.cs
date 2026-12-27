@@ -1,5 +1,6 @@
 using GalgameManager.Models;
 using GalgameManager.WinApp.Base.Contracts;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -7,6 +8,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
 using PotatoVN.PlaySessions.Models;
+using PotatoVN.PlaySessions.Services;
 using PotatoVN.PlaySessions.Storage;
 using Windows.UI;
 
@@ -27,6 +29,7 @@ internal sealed class PlayedTimePageEnhancer
 
     private readonly IPotatoVnApi _hostApi;
     private readonly PlaySessionStore _store;
+    private readonly PlaySessionTracker _tracker;
     private readonly Action<InfoBarSeverity, string> _log;
 
     private readonly object _pollLock = new();
@@ -44,24 +47,31 @@ internal sealed class PlayedTimePageEnhancer
     private ItemsRepeater? _activeRepeater;
     private CommandBar? _activeCommandBar;
     private AppBarButton? _sessionsCommandButton;
+    private IReadOnlyList<PlaySessionRecord> _completedRecordsForActiveGame = [];
+    private DispatcherQueueTimer? _liveTimer;
+    private LiveSignature? _lastLiveSignature;
     private Dictionary<DateOnly, List<DailySessionSlice>> _activeSlicesByDate = new();
     private readonly Dictionary<UIElement, RowHookState> _rowStates = new();
     private readonly Dictionary<UIElement, (UIElement Target, TappedEventHandler Handler)> _rowTapHooks = new();
+
+    private readonly record struct LiveSignature(DateOnly LocalDate, int ActiveRoundedMinutes, int HostTodayMinutes, string? SessionId);
 
     private sealed class RowHookState
     {
         public required Rectangle OriginalRect { get; init; }
         public required StackPanel OverlayPanel { get; init; }
-        public required long WidthCallbackToken { get; init; }
+        public long WidthCallbackToken { get; set; }
     }
 
     public PlayedTimePageEnhancer(
         IPotatoVnApi hostApi,
         PlaySessionStore store,
+        PlaySessionTracker tracker,
         Action<InfoBarSeverity, string> log)
     {
         _hostApi = hostApi;
         _store = store;
+        _tracker = tracker;
         _log = log;
     }
 
@@ -94,6 +104,19 @@ internal sealed class PlayedTimePageEnhancer
         {
             StartWindowPollTimer();
         }
+    }
+
+    public void NotifySessionStateChanged(Guid gameUuid)
+    {
+        if (_disposed) return;
+
+        SafeInvokeOnMainThread(() =>
+        {
+            if (!_disposed && _activeGame is not null && _activeGame.Uuid == gameUuid)
+            {
+                ReloadActivePageSlicesOnUiThread();
+            }
+        });
     }
 
     public void Stop()
@@ -326,7 +349,7 @@ internal sealed class PlayedTimePageEnhancer
     {
         _activePage = page;
         _activeGame = game;
-        _activeSlicesByDate = _store.ReadDailySlicesForGame(game.Uuid);
+        ReloadActivePageSlicesOnUiThread();
 
         _activePage.Unloaded += OnPlayedTimePageUnloaded;
 
@@ -385,6 +408,9 @@ internal sealed class PlayedTimePageEnhancer
 
     private void DetachPageOnUiThread(bool restoreVisuals = true)
     {
+        StopLiveTimerOnUiThread();
+        _lastLiveSignature = null;
+        _completedRecordsForActiveGame = [];
         ClearAllRowHooksOnUiThread(restoreVisuals);
         DetachCommandButtonOnUiThread(removeFromBar: restoreVisuals);
 
@@ -528,23 +554,18 @@ internal sealed class PlayedTimePageEnhancer
         origRect.IsHitTestVisible = false;
 
         int hostMinutes = ResolveHostDayMinutes(_activeGame, dateText, parsedDate.Value);
-        List<DailySessionSlice> capturedSlices = slices;
-        Rectangle capturedRect = origRect;
-        StackPanel capturedOverlay = overlayPanel;
-
-        long token = capturedRect.RegisterPropertyChangedCallback(
-            FrameworkElement.WidthProperty,
-            (_, _) => RenderSegmentsOnUiThread(capturedRect, capturedOverlay, capturedSlices, hostMinutes));
-
-        _rowStates[rowPanel!] = new RowHookState
+        var state = new RowHookState
         {
-            OriginalRect = capturedRect,
-            OverlayPanel = capturedOverlay,
-            WidthCallbackToken = token
+            OriginalRect = origRect,
+            OverlayPanel = overlayPanel
         };
+        state.WidthCallbackToken = origRect.RegisterPropertyChangedCallback(
+            FrameworkElement.WidthProperty,
+            (_, _) => RenderSegmentsOnUiThread(state, slices, hostMinutes));
+        _rowStates[rowPanel!] = state;
 
-        AttachRowTapHookOnUiThread(rowPanel!, capturedOverlay, parsedDate.Value);
-        RenderSegmentsOnUiThread(capturedRect, capturedOverlay, capturedSlices, hostMinutes);
+        AttachRowTapHookOnUiThread(rowPanel!, overlayPanel, parsedDate.Value);
+        RenderSegmentsOnUiThread(state, slices, hostMinutes);
     }
 
     private void AttachRowTapHookOnUiThread(UIElement rowKey, UIElement target, DateOnly date)
@@ -666,18 +687,76 @@ internal sealed class PlayedTimePageEnhancer
             _store,
             initialDate,
             ReloadActivePageSlicesOnUiThread,
-            _log);
+            _log,
+            () => _tracker.GetLiveActiveSessionRecord(game.Uuid));
     }
 
     private void ReloadActivePageSlicesOnUiThread()
     {
-        if (_disposed || _activeGame is null || _activeRepeater is null)
+        if (_disposed || _activeGame is null || _activePage is null) return;
+
+        _completedRecordsForActiveGame = _store.ReadSessionsForGame(_activeGame.Uuid);
+        RefreshLiveSlicesOnUiThread(_activeGame, force: true);
+
+        if (!_tracker.HasActiveSession(_activeGame.Uuid))
         {
+            StopLiveTimerOnUiThread();
+        }
+        else if (_liveTimer is null)
+        {
+            if (_activePage.DispatcherQueue is { } dispatcherQueue)
+            {
+                _liveTimer = dispatcherQueue.CreateTimer();
+                _liveTimer.Interval = TimeSpan.FromSeconds(15);
+                _liveTimer.IsRepeating = true;
+                _liveTimer.Tick += OnLiveTimerTick;
+                _liveTimer.Start();
+            }
+        }
+    }
+
+    private void StopLiveTimerOnUiThread()
+    {
+        if (_liveTimer is null) return;
+        _liveTimer.Stop();
+        _liveTimer.Tick -= OnLiveTimerTick;
+        _liveTimer = null;
+    }
+
+    private void OnLiveTimerTick(DispatcherQueueTimer sender, object args)
+    {
+        if (sender != _liveTimer) return;
+        if (_disposed || _activePage is null || _activeGame is null || !_tracker.HasActiveSession(_activeGame.Uuid))
+        {
+            StopLiveTimerOnUiThread();
             return;
         }
 
-        _activeSlicesByDate = _store.ReadDailySlicesForGame(_activeGame.Uuid);
-        RefreshRealizedRowsOnUiThread(_activeRepeater);
+        RefreshLiveSlicesOnUiThread(_activeGame, force: false);
+    }
+
+    private void RefreshLiveSlicesOnUiThread(Galgame game, bool force)
+    {
+        DateTimeOffset now = DateTimeOffset.Now;
+        DateOnly today = DateOnly.FromDateTime(now.Date);
+        PlaySessionRecord? active = _tracker.GetLiveActiveSessionRecord(game.Uuid, now);
+        LiveSignature? signature = null;
+        if (active is not null)
+        {
+            DateTimeOffset todayStart = new(now.Date, TimeZoneInfo.Local.GetUtcOffset(now.Date));
+            TimeSpan duration = active.End - (active.Start > todayStart ? active.Start : todayStart);
+            int hostMinutes = ResolveHostDayMinutes(game, today.ToString("yyyy/M/d"), today);
+            signature = new LiveSignature(today, RoundedMinutes(duration), hostMinutes, active.Id);
+        }
+
+        if (!force && signature == _lastLiveSignature) return;
+
+        _activeSlicesByDate = PlaySessionStore.BuildDailySlices(_completedRecordsForActiveGame, active);
+        _lastLiveSignature = signature;
+        if (_activeRepeater is not null)
+        {
+            RefreshRealizedRowsOnUiThread(_activeRepeater);
+        }
     }
 
     private static bool TryMatchRowStructure(
@@ -816,11 +895,12 @@ internal sealed class PlayedTimePageEnhancer
     }
 
     private static void RenderSegmentsOnUiThread(
-        Rectangle origRect,
-        StackPanel overlayPanel,
+        RowHookState state,
         IReadOnlyList<DailySessionSlice> slices,
         int hostMinutes)
     {
+        Rectangle origRect = state.OriginalRect;
+        StackPanel overlayPanel = state.OverlayPanel;
         overlayPanel.Children.Clear();
 
         double totalWidth = origRect.Width;
@@ -833,91 +913,70 @@ internal sealed class PlayedTimePageEnhancer
         overlayPanel.Width = totalWidth;
         overlayPanel.Height = barHeight;
 
-        double recordedSeconds = 0;
-        foreach (DailySessionSlice s in slices)
-        {
-            recordedSeconds += Math.Max(0, s.Duration.TotalSeconds);
-        }
-
-        if (recordedSeconds <= 0)
-        {
-            return;
-        }
-
-        double hostSeconds = Math.Max(0, hostMinutes) * 60.0;
-        double remainderSeconds = Math.Max(0, hostSeconds - recordedSeconds);
-        bool includeRemainder = remainderSeconds >= RemainderMinSeconds;
-        double denominatorSeconds = recordedSeconds + (includeRemainder ? remainderSeconds : 0);
-
-        int segmentCount = slices.Count + (includeRemainder ? 1 : 0);
-        double gap = segmentCount > 1 ? DefaultSegmentGap : 0.0;
-        if (segmentCount > 1 && gap * (segmentCount - 1) > totalWidth * 0.4)
-        {
-            gap = Math.Max(0, Math.Floor(totalWidth * 0.4 / (segmentCount - 1)));
-        }
-
+        var segments = BuildSegments(slices, hostMinutes);
+        double[] widths = ComputeSegmentWidths(segments, totalWidth, out double gap);
         overlayPanel.Spacing = gap;
-        double availableWidth = Math.Max(0, totalWidth - gap * (segmentCount - 1));
-        if (availableWidth <= 0)
-        {
-            return;
-        }
-
-        var durations = new double[segmentCount];
-        for (int i = 0; i < slices.Count; i++)
-        {
-            durations[i] = Math.Max(0, slices[i].Duration.TotalSeconds);
-        }
-        if (includeRemainder)
-        {
-            durations[segmentCount - 1] = remainderSeconds;
-        }
-
-        double[] widths = ComputeSegmentWidths(durations, denominatorSeconds, availableWidth);
         Color accentColor = ResolveAccentColor();
 
-        for (int i = 0; i < slices.Count; i++)
+        for (int index = 0; index < segments.Count; index++)
         {
-            double segWidth = widths[i];
+            double segWidth = widths[index];
             if (segWidth <= 0) continue;
 
-            DailySessionSlice slice = slices[i];
-
+            (DailySessionSlice? slice, double seconds) = segments[index];
             var bar = new Border
             {
                 Width = segWidth,
                 Height = barHeight,
                 CornerRadius = new CornerRadius(0),
-                Background = new SolidColorBrush(accentColor)
+                Background = new SolidColorBrush(accentColor) { Opacity = slice is null ? 0.35 : 1.0 }
             };
 
-            ToolTipService.SetToolTip(bar, FormatSessionTooltip(slice));
+            string tooltip = slice is null
+                ? $"历史/其他汇总 · {FormatDuration(TimeSpan.FromSeconds(seconds))}"
+                : FormatSessionTooltip(slice);
+            ToolTipService.SetToolTip(bar, tooltip);
             overlayPanel.Children.Add(bar);
-        }
-
-        if (includeRemainder)
-        {
-            double remWidth = widths[segmentCount - 1];
-            if (remWidth > 0)
-            {
-                var remBar = new Border
-                {
-                    Width = remWidth,
-                    Height = barHeight,
-                    CornerRadius = new CornerRadius(0),
-                    Background = new SolidColorBrush(accentColor) { Opacity = 0.35 }
-                };
-
-                string remTooltip = $"历史/其他汇总 · {FormatDuration(TimeSpan.FromSeconds(remainderSeconds))}";
-                ToolTipService.SetToolTip(remBar, remTooltip);
-                overlayPanel.Children.Add(remBar);
-            }
         }
     }
 
-    private static double[] ComputeSegmentWidths(double[] durations, double totalSeconds, double availableWidth)
+    private static List<(DailySessionSlice? Slice, double Seconds)> BuildSegments(
+        IReadOnlyList<DailySessionSlice> slices, int hostMinutes)
     {
-        int count = durations.Length;
+        var segments = new List<(DailySessionSlice? Slice, double Seconds)>(slices.Count + 1);
+        double recordedSeconds = 0;
+        foreach (DailySessionSlice slice in slices)
+        {
+            double seconds = Math.Max(0, slice.Duration.TotalSeconds);
+            recordedSeconds += seconds;
+            if (!slice.IsActive) segments.Add((slice, seconds));
+        }
+
+        double hostSeconds = Math.Max(0, hostMinutes) * 60.0;
+        double remainderSeconds = Math.Max(0, hostSeconds - recordedSeconds);
+        if (remainderSeconds >= RemainderMinSeconds)
+        {
+            segments.Add((null, remainderSeconds));
+        }
+
+        foreach (DailySessionSlice slice in slices)
+        {
+            if (slice.IsActive) segments.Add((slice, Math.Max(0, slice.Duration.TotalSeconds)));
+        }
+        return segments;
+    }
+
+    private static double[] ComputeSegmentWidths(
+        IReadOnlyList<(DailySessionSlice? Slice, double Seconds)> segments, double totalWidth, out double gap)
+    {
+        int count = segments.Count;
+        gap = count > 1 ? DefaultSegmentGap : 0.0;
+        if (count > 1 && gap * (count - 1) > totalWidth * 0.4)
+        {
+            gap = Math.Max(0, Math.Floor(totalWidth * 0.4 / (count - 1)));
+        }
+        double availableWidth = Math.Max(0, totalWidth - gap * (count - 1));
+        double totalSeconds = segments.Sum(segment => segment.Seconds);
         var widths = new double[count];
         if (count == 0 || totalSeconds <= 0 || availableWidth <= 0)
         {
@@ -937,7 +996,7 @@ internal sealed class PlayedTimePageEnhancer
             }
             else
             {
-                w = minBarWidth + distributable * (durations[i] / totalSeconds);
+                w = minBarWidth + distributable * (segments[i].Seconds / totalSeconds);
                 used += w;
             }
             widths[i] = w;
@@ -994,11 +1053,16 @@ internal sealed class PlayedTimePageEnhancer
     private static string FormatSessionTooltip(DailySessionSlice slice)
     {
         string startText = slice.SliceStart.ToString("HH:mm");
-        string endText = slice.ContinuesToNextDay && slice.SliceEnd.Hour == 0 && slice.SliceEnd.Minute == 0
-            ? "24:00"
-            : slice.SliceEnd.ToString("HH:mm");
-
+        bool crossesMidnight = slice.ContinuesToNextDay && slice.SliceEnd.Hour == 0 && slice.SliceEnd.Minute == 0;
         string durationText = FormatDuration(slice.Duration);
+        if (slice.IsActive)
+        {
+            return slice.ContinuesToNextDay
+                ? $"{startText} ~ 24:00 · {durationText}（正在游玩，跨日）"
+                : $"{startText} ~ 进行中 · {durationText}（正在游玩）";
+        }
+
+        string endText = crossesMidnight ? "24:00" : slice.SliceEnd.ToString("HH:mm");
         string suffix = slice.EndReason switch
         {
             SessionEndReasons.Recovered => "（异常恢复）",
@@ -1010,9 +1074,12 @@ internal sealed class PlayedTimePageEnhancer
         return $"{startText} ~ {endText} · {durationText}{suffix}";
     }
 
+    private static int RoundedMinutes(TimeSpan duration) =>
+        (int)Math.Round(Math.Max(0, duration.TotalMinutes), MidpointRounding.AwayFromZero);
+
     private static string FormatDuration(TimeSpan duration)
     {
-        int totalMinutes = (int)Math.Round(Math.Max(0, duration.TotalMinutes), MidpointRounding.AwayFromZero);
+        int totalMinutes = RoundedMinutes(duration);
         if (totalMinutes <= 0)
         {
             return "< 1 分钟";

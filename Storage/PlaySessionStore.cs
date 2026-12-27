@@ -164,7 +164,10 @@ internal sealed class PlaySessionStore
         }
     }
 
-    public void ReplaceSessionsForGame(Guid gameUuid, IReadOnlyList<PlaySessionRecord> updatedGameSessions)
+    public void ReplaceSessionsForGame(
+        Guid gameUuid,
+        IReadOnlyList<PlaySessionRecord> updatedGameSessions,
+        IReadOnlySet<string>? originalIds = null)
     {
         if (gameUuid == Guid.Empty) return;
 
@@ -192,7 +195,8 @@ internal sealed class PlaySessionStore
                         // Preserve unrecognized/corrupted lines verbatim.
                     }
 
-                    if (parsed is not null && MatchesUuid(parsed.GameUuid, targetUuid, gameUuid))
+                    if (parsed is not null && MatchesUuid(parsed.GameUuid, targetUuid, gameUuid)
+                        && (originalIds is null || originalIds.Contains(parsed.Id) || parsed.EndReason == SessionEndReasons.Active))
                     {
                         continue;
                     }
@@ -203,6 +207,7 @@ internal sealed class PlaySessionStore
 
             foreach (PlaySessionRecord record in updatedGameSessions)
             {
+                if (record.EndReason == SessionEndReasons.Active) continue;
                 DateTimeOffset start = TrimToSeconds(record.Start);
                 DateTimeOffset end = TrimToSeconds(record.End);
                 if (end <= start) continue;
@@ -285,10 +290,28 @@ internal sealed class PlaySessionStore
         return result;
     }
 
-    public Dictionary<DateOnly, List<DailySessionSlice>> ReadDailySlicesForGame(Guid gameUuid)
+    public Dictionary<DateOnly, List<DailySessionSlice>> ReadDailySlicesForGame(
+        Guid gameUuid,
+        PlaySessionRecord? activeSession = null)
     {
         List<PlaySessionRecord> records = ReadSessionsForGame(gameUuid);
-        return SliceSessionsByLocalDate(records);
+        return BuildDailySlices(records, activeSession);
+    }
+
+    public static Dictionary<DateOnly, List<DailySessionSlice>> BuildDailySlices(
+        IEnumerable<PlaySessionRecord> completedRecords,
+        PlaySessionRecord? activeSession = null)
+    {
+        if (activeSession is null || activeSession.End <= activeSession.Start)
+        {
+            return SliceSessionsByLocalDate(completedRecords);
+        }
+
+        var combined = new List<PlaySessionRecord>(completedRecords)
+        {
+            activeSession
+        };
+        return SliceSessionsByLocalDate(combined);
     }
 
     public static Dictionary<DateOnly, List<DailySessionSlice>> SliceSessionsByLocalDate(IEnumerable<PlaySessionRecord> records)
@@ -300,6 +323,9 @@ internal sealed class PlaySessionStore
             DateTimeOffset startLocal = record.Start.ToLocalTime();
             DateTimeOffset endLocal = record.End.ToLocalTime();
             if (endLocal <= startLocal) continue;
+
+            string endReason = string.IsNullOrWhiteSpace(record.EndReason) ? SessionEndReasons.Normal : record.EndReason;
+            bool isActive = string.Equals(endReason, SessionEndReasons.Active, StringComparison.Ordinal);
 
             DateOnly startDate = DateOnly.FromDateTime(startLocal.DateTime);
             DateOnly endDate = DateOnly.FromDateTime(endLocal.DateTime);
@@ -324,8 +350,9 @@ internal sealed class PlaySessionStore
                 list.Add(new DailySessionSlice(
                     segStart,
                     segEnd,
-                    string.IsNullOrWhiteSpace(record.EndReason) ? SessionEndReasons.Normal : record.EndReason,
-                    continuesToNext));
+                    endReason,
+                    continuesToNext,
+                    isActive));
             }
         }
 
