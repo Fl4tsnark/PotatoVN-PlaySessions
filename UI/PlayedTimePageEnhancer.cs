@@ -41,6 +41,8 @@ internal sealed class PlayedTimePageEnhancer
     private Window? _attachedWindow;
     private FrameworkElement? _pendingWindowContent;
     private Frame? _attachedFrame;
+    private XamlRoot? _activeXamlRoot;
+    private double _activeRasterizationScale = 1.0;
 
     private Page? _activePage;
     private Galgame? _activeGame;
@@ -349,6 +351,7 @@ internal sealed class PlayedTimePageEnhancer
     {
         _activePage = page;
         _activeGame = game;
+        AttachXamlRootListenerOnUiThread();
         ReloadActivePageSlicesOnUiThread();
 
         _activePage.Unloaded += OnPlayedTimePageUnloaded;
@@ -369,6 +372,7 @@ internal sealed class PlayedTimePageEnhancer
     {
         if (_disposed || _activePage is null || _activeGame is null) return;
 
+        AttachXamlRootListenerOnUiThread();
         EnsureCommandButtonOnUiThread(_activePage);
 
         if (_activeRepeater is null)
@@ -414,6 +418,15 @@ internal sealed class PlayedTimePageEnhancer
         ClearAllRowHooksOnUiThread(restoreVisuals);
         DetachCommandButtonOnUiThread(removeFromBar: restoreVisuals);
 
+        try
+        {
+            DetachXamlRootListenerOnUiThread();
+        }
+        catch
+        {
+            // Ignore teardown errors.
+        }
+
         if (_activeRepeater is not null)
         {
             try
@@ -444,6 +457,81 @@ internal sealed class PlayedTimePageEnhancer
 
         _activeGame = null;
         _activeSlicesByDate = new Dictionary<DateOnly, List<DailySessionSlice>>();
+    }
+
+    private double ResolveRasterizationScale(FrameworkElement? overlayPanel, FrameworkElement? origRect)
+    {
+        XamlRoot? xamlRoot = overlayPanel?.XamlRoot ?? origRect?.XamlRoot ?? _activePage?.XamlRoot ?? _attachedWindow?.Content?.XamlRoot;
+        double scale = xamlRoot?.RasterizationScale ?? 1.0;
+        return scale > 0.01 && double.IsFinite(scale) ? scale : 1.0;
+    }
+
+    private void AttachXamlRootListenerOnUiThread()
+    {
+        XamlRoot? xamlRoot = _activePage?.XamlRoot ?? _attachedWindow?.Content?.XamlRoot;
+        if (ReferenceEquals(xamlRoot, _activeXamlRoot))
+        {
+            return;
+        }
+
+        DetachXamlRootListenerOnUiThread();
+        if (xamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            xamlRoot.Changed += OnActiveXamlRootChanged;
+        }
+        catch
+        {
+            // Ignore subscription failures on torn-down surfaces.
+            return;
+        }
+
+        _activeXamlRoot = xamlRoot;
+        double scale = xamlRoot.RasterizationScale;
+        _activeRasterizationScale = scale > 0.01 && double.IsFinite(scale) ? scale : 1.0;
+    }
+
+    private void DetachXamlRootListenerOnUiThread()
+    {
+        if (_activeXamlRoot is not null)
+        {
+            try
+            {
+                _activeXamlRoot.Changed -= OnActiveXamlRootChanged;
+            }
+            catch
+            {
+                // Ignore COM disconnect during window close.
+            }
+            _activeXamlRoot = null;
+        }
+
+        _activeRasterizationScale = 1.0;
+    }
+
+    private void OnActiveXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _activeXamlRoot) || _activePage is null || _activeGame is null)
+        {
+            return;
+        }
+
+        double scale = sender.RasterizationScale;
+        double newScale = scale > 0.01 && double.IsFinite(scale) ? scale : 1.0;
+        if (Math.Abs(newScale - _activeRasterizationScale) < 0.001)
+        {
+            return;
+        }
+
+        _activeRasterizationScale = newScale;
+        if (_activeRepeater is not null)
+        {
+            RefreshRealizedRowsOnUiThread(_activeRepeater);
+        }
     }
 
     private void RefreshRealizedRowsOnUiThread(ItemsRepeater repeater)
@@ -894,7 +982,7 @@ internal sealed class PlayedTimePageEnhancer
         }
     }
 
-    private static void RenderSegmentsOnUiThread(
+    private void RenderSegmentsOnUiThread(
         RowHookState state,
         IReadOnlyList<DailySessionSlice> slices,
         int hostMinutes)
@@ -910,11 +998,12 @@ internal sealed class PlayedTimePageEnhancer
         }
 
         double barHeight = double.IsNaN(origRect.Height) || origRect.Height <= 0 ? BarHeight : origRect.Height;
-        overlayPanel.Width = totalWidth;
-        overlayPanel.Height = barHeight;
-
+        double rasterizationScale = ResolveRasterizationScale(overlayPanel, origRect);
         var segments = BuildSegments(slices, hostMinutes);
-        double[] widths = ComputeSegmentWidths(segments, totalWidth, out double gap);
+        double[] widths = ComputeSegmentWidths(
+            segments, totalWidth, rasterizationScale, out double gap, out double alignedTotalWidth);
+        overlayPanel.Width = alignedTotalWidth;
+        overlayPanel.Height = barHeight;
         overlayPanel.Spacing = gap;
         Color accentColor = ResolveAccentColor();
 
@@ -966,40 +1055,71 @@ internal sealed class PlayedTimePageEnhancer
         return segments;
     }
 
-    private static double[] ComputeSegmentWidths(
-        IReadOnlyList<(DailySessionSlice? Slice, double Seconds)> segments, double totalWidth, out double gap)
+    internal static double[] ComputeSegmentWidths(
+        IReadOnlyList<(DailySessionSlice? Slice, double Seconds)> segments,
+        double totalWidth,
+        double rasterizationScale,
+        out double gap,
+        out double alignedTotalWidth)
     {
+        double scale = rasterizationScale > 0.01 && double.IsFinite(rasterizationScale) ? rasterizationScale : 1.0;
         int count = segments.Count;
-        gap = count > 1 ? DefaultSegmentGap : 0.0;
-        if (count > 1 && gap * (count - 1) > totalWidth * 0.4)
+        if (count == 0 || double.IsNaN(totalWidth) || totalWidth <= 0.5)
         {
-            gap = Math.Max(0, Math.Floor(totalWidth * 0.4 / (count - 1)));
-        }
-        double availableWidth = Math.Max(0, totalWidth - gap * (count - 1));
-        double totalSeconds = segments.Sum(segment => segment.Seconds);
-        var widths = new double[count];
-        if (count == 0 || totalSeconds <= 0 || availableWidth <= 0)
-        {
-            return widths;
+            gap = 0.0;
+            alignedTotalWidth = 0.0;
+            return new double[count];
         }
 
-        double minBarWidth = availableWidth >= count * 2.0 ? 2.0 : 0.0;
-        double distributable = Math.Max(0, availableWidth - minBarWidth * count);
-        double used = 0;
+        // Snap the container to the physical-pixel grid so bars and gaps sum to its exact width.
+        int totalPx = Math.Max(1, (int)Math.Round(totalWidth * scale, MidpointRounding.AwayFromZero));
+        alignedTotalWidth = totalPx / scale;
 
+        int defaultGapPx = Math.Max(1, (int)Math.Floor(DefaultSegmentGap * scale + 1e-9));
+        int gapPx;
+        if (count > 1)
+        {
+            int maxGapPxByRatio = (int)Math.Floor(totalPx * 0.4 / (count - 1) + 1e-9);
+            int maxGapPxByMinBars = totalPx >= count ? (totalPx - count) / (count - 1) : 0;
+            gapPx = Math.Max(0, Math.Min(defaultGapPx, Math.Min(maxGapPxByRatio, maxGapPxByMinBars)));
+        }
+        else
+        {
+            gapPx = 0;
+        }
+        gap = gapPx / scale;
+
+        int availablePx = Math.Max(0, totalPx - gapPx * (count - 1));
+        int preferredMinBarPx = Math.Max(2, defaultGapPx);
+        int minBarPx = availablePx >= count * preferredMinBarPx ? preferredMinBarPx : (availablePx >= count ? 1 : 0);
+        int distributablePx = Math.Max(0, availablePx - minBarPx * count);
+
+        double totalSeconds = 0;
         for (int i = 0; i < count; i++)
         {
-            double w;
+            totalSeconds += Math.Max(0, segments[i].Seconds);
+        }
+
+        var widths = new double[count];
+        double cumulativeSeconds = 0;
+        int allocatedDistributablePx = 0;
+        for (int i = 0; i < count; i++)
+        {
+            cumulativeSeconds += Math.Max(0, segments[i].Seconds);
+            int targetDistributablePx;
             if (i == count - 1)
             {
-                w = Math.Max(0, availableWidth - used);
+                targetDistributablePx = distributablePx;
             }
             else
             {
-                w = minBarWidth + distributable * (segments[i].Seconds / totalSeconds);
-                used += w;
+                double proportion = totalSeconds > 0 ? cumulativeSeconds / totalSeconds : 0.0;
+                targetDistributablePx = (int)Math.Round(distributablePx * proportion, MidpointRounding.AwayFromZero);
             }
-            widths[i] = w;
+            int deltaPx = Math.Max(0, targetDistributablePx - allocatedDistributablePx);
+            allocatedDistributablePx += deltaPx;
+            int segPx = minBarPx + deltaPx;
+            widths[i] = segPx / scale;
         }
 
         return widths;
